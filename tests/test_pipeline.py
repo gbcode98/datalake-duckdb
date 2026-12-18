@@ -46,7 +46,8 @@ def test_pipeline_gera_todas_as_tabelas(lake):
                UNION ALL SELECT 'geracao', count(*) FROM geracao_horaria
                UNION ALL SELECT 'clima', count(*) FROM clima_diario
                UNION ALL SELECT 'energia', count(*) FROM energia_diaria
-               UNION ALL SELECT 'matriz', count(*) FROM matriz_mensal""",
+               UNION ALL SELECT 'matriz', count(*) FROM matriz_mensal
+               UNION ALL SELECT 'capitais', count(*) FROM clima_capitais_mensal""",
         )
     )
     assert contagens == {
@@ -55,6 +56,7 @@ def test_pipeline_gera_todas_as_tabelas(lake):
         "clima": len(CAPITAIS) * DIAS,
         "energia": 5 * DIAS,  # 4 subsistemas + SIN
         "matriz": 5 * 4,  # 5 recortes x 4 fontes, um mês
+        "capitais": len(CAPITAIS),  # um mês por capital
     }
 
 

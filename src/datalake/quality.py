@@ -151,6 +151,11 @@ CHECAGENS = [
         "aviso",
     ),
     Checagem(
+        "clima_capitais_mensal: chave única (capital, mês)",
+        "gold",
+        _duplicadas("clima_capitais_mensal", "cod_ibge, mes"),
+    ),
+    Checagem(
         "matriz_mensal: participações do mês somam 100%",
         "gold",
         """SELECT count(*) FROM (

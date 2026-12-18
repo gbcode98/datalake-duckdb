@@ -10,8 +10,9 @@ barram dado ruim e um painel em Streamlit responde:
 - Quanto a carga de energia sobe quando esquenta, em cada região do país?
 - De onde vem a energia: hidráulica, térmica, eólica ou solar, e como isso muda mês a mês?
 - Como estão os reservatórios das hidrelétricas em relação ao ano passado?
+- Quais capitais são as mais quentes e as mais chuvosas?
 
-![Painel com indicadores, carga e temperatura, matriz de geração e reservatórios](docs/painel.png)
+![Painel no tema escuro: indicadores com mini-gráficos, carga e temperatura, comparação ano a ano e sensibilidade ao calor](docs/painel.png)
 
 ## Arquitetura
 
@@ -85,8 +86,26 @@ Sudeste/Centro-Oeste) é ponderada pela população dos estados que ele atende.
 | `energia_diaria` | Carga, geração por fonte, reservatórios e clima ponderado, por subsistema e dia, mais o total do SIN |
 | `matriz_mensal` | Geração mensal por fonte (GWh) e participação de cada fonte |
 | `sensibilidade_clima` | Quantos MW médios a carga varia por grau de temperatura máxima, por subsistema e ano |
+| `clima_capitais_mensal` | Temperatura e chuva de cada capital por mês, com coordenadas e população do estado (para o mapa) |
 
 Desde 2022 o lake ocupa cerca de 12 MB no bronze e 5 MB no silver (174 mil linhas horárias de geração).
+
+## Painel
+
+O painel lê só a camada gold e se organiza em abas: **Carga e clima**, **Geração**, **Reservatórios**,
+**Mapa das capitais** e **Dados**. O filtro de subsistema e período vale para todas.
+
+- **Tema claro e escuro** num botão no topo. A escolha fica na URL (`?tema=claro`), então um link
+  compartilhado abre no mesmo tema. Cada tema tem a própria paleta; as cores das fontes de energia
+  foram checadas para daltonismo e vêm sempre com legenda e rótulo.
+- **Indicadores com mini-gráficos** dos últimos 90 dias e a variação contra um ano antes.
+- **Comparação ano a ano** da carga e dos reservatórios: o ano atual contra o anterior e a faixa
+  (mínimo e máximo) dos anos anteriores, com um resumo em texto do que mudou.
+- **Mapa das 27 capitais** com temperatura máxima ou chuva do período, tamanho pela população do
+  estado e destaque para as capitais do subsistema escolhido.
+- **Dados** em tabela, com download em CSV e o resultado da última execução de cada checagem de qualidade.
+
+![Painel no tema claro, aba do mapa das capitais com a temperatura máxima média e o ranking das mais quentes](docs/painel-claro.png)
 
 ## Decisões de engenharia
 
@@ -99,10 +118,10 @@ Desde 2022 o lake ocupa cerca de 12 MB no bronze e 5 MB no silver (174 mil linha
 - **Dados reais são sujos, e o pipeline trata isso.** O ONS grava o código do subsistema com espaço
   (`"SE "`), publicou o balanço de 2022 com os números como texto e mistura linhas do SIN com as dos
   subsistemas, e há geração negativa por ruído de medição. Cada caso é tratado na silver e coberto por teste.
-- **Qualidade barra o pipeline.** São 22 checagens em SQL: chave única, faixas válidas, dias faltando e
+- **Qualidade barra o pipeline.** São 23 checagens em SQL: chave única, faixas válidas, dias faltando e
   consistência entre conjuntos (a média da carga horária confere com a carga diária; o percentual dos
   reservatórios confere com EAR / EAR máxima). Falha grave interrompe a DAG antes do gold. O resultado
-  fica gravado no lake e aparece no rodapé do painel.
+  fica gravado no lake e aparece no painel.
 - **SQL do DuckDB onde ele ajuda.** `ASOF JOIN` usa a estimativa de população mais recente (o IBGE não
   publica todo ano), `GROUPING SETS` calcula subsistemas e o total do SIN numa passada, `UNPIVOT` monta
   a matriz por fonte, `weighted_avg` faz a média ponderada e `regr_slope` calcula a sensibilidade.
@@ -159,13 +178,14 @@ datalake consultar "SELECT * FROM sensibilidade_clima WHERE subsistema = 'SIN'"
 ## Testes e CI
 
 ```bash
-pytest          # 16 testes, sem internet
+pytest          # 19 testes, sem internet
 ruff check .
 ```
 
 Os testes rodam o pipeline inteiro contra APIs falsas que imitam as manias reais do ONS (espaços no código,
 números como texto, linhas do SIN, geração negativa) e conferem o total do SIN, a média ponderada, a
-ingestão incremental e o bloqueio de dado ruim pela qualidade.
+ingestão incremental e o bloqueio de dado ruim pela qualidade. O painel também é testado: abre sobre o lake
+gerado nos testes, nos dois temas e em todos os subsistemas, sem erro.
 
 No GitHub Actions, cada push roda lint e testes e depois um **teste ponta a ponta**: sobe o
 `docker compose`, dispara a DAG pela API REST do Airflow contra as APIs reais, confere a camada gold e
@@ -183,7 +203,9 @@ verifica se o painel responde.
 │   ├── sources/                     # clientes do ONS, IBGE e Open-Meteo
 │   ├── sql/silver/, sql/gold/       # transformações em SQL
 │   └── cli.py                       # comando `datalake`
-├── app/dashboard.py                 # painel Streamlit
+├── app/
+│   ├── dashboard.py                 # painel Streamlit
+│   └── tema.py                      # temas claro e escuro: cores, CSS e estilo dos gráficos
 ├── docker/                          # imagens do Airflow e do painel
 ├── docker-compose.yml               # RustFS, Postgres, Airflow e painel
 ├── scripts/e2e_airflow.py           # teste ponta a ponta do CI

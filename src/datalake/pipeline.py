@@ -54,6 +54,7 @@ GOLD = (
     Tabela("energia_diaria", "gold"),
     Tabela("matriz_mensal", "gold"),
     Tabela("sensibilidade_clima", "gold"),
+    Tabela("clima_capitais_mensal", "gold"),
 )
 
 
