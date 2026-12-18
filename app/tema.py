@@ -39,6 +39,7 @@ class Tema:
     fontes: dict[str, str]
     rampa_calor: tuple[str, ...]
     rampa_chuva: tuple[str, ...]
+    rampa_geracao: tuple[str, ...]
     mapa: str
 
 
@@ -66,6 +67,7 @@ ESCURO = Tema(
     # No escuro, mais intenso = mais claro.
     rampa_calor=("#7a3412", "#b4481b", "#e2662a", "#f8a062", "#ffd3ad"),
     rampa_chuva=("#1d4470", "#21639f", "#2f86c9", "#5fb3ea", "#b2e0ff"),
+    rampa_geracao=("#2a2346", "#4b3a87", "#7559c9", "#a78bfa", "#ddd3ff"),
     mapa="carto-darkmatter",
 )
 
@@ -92,6 +94,7 @@ CLARO = Tema(
     fontes={"hidraulica": "#257de0", "termica": "#f47230", "eolica": "#00b894", "solar": "#f2a600"},
     rampa_calor=("#fdba74", "#fb8a3c", "#ea580c", "#b93d0b", "#7c2d12"),
     rampa_chuva=("#7cc8f2", "#38a6e8", "#0284c7", "#075985", "#0c3a5e"),
+    rampa_geracao=("#ebe5fd", "#c3b2f7", "#9a7bec", "#6d3fd6", "#43188f"),
     mapa="carto-positron",
 )
 
@@ -204,6 +207,14 @@ button[data-variant="segmented_control"][aria-checked="true"] {{
 }}
 [data-testid="stDownloadButton"] button:hover {{ border-color: var(--acento) !important; }}
 [data-testid="stDownloadButton"] button * {{ color: inherit !important; }}
+[data-testid="stButton"] button {{
+  background: var(--cartao) !important; color: var(--texto) !important;
+  border: 1px solid var(--borda) !important;
+}}
+[data-testid="stButton"] button:hover {{
+  border-color: var(--acento) !important; color: var(--acento) !important;
+}}
+[data-testid="stButton"] button * {{ color: inherit !important; }}
 
 /* abas */
 [role="tablist"] {{ gap: 22px; border-bottom: 1px solid var(--borda); }}
@@ -316,6 +327,24 @@ div[class*="st-key-cartao"] {{
 .ranking .pos {{ font: 700 11px var(--mono); color: var(--texto2); }}
 .ranking .uf {{ color: var(--texto2); font: 600 11px var(--mono); margin-left: 6px; }}
 .ranking .v {{ font-weight: 700; font-variant-numeric: tabular-nums; }}
+
+.trilha {{ font: 600 11.5px var(--mono); letter-spacing: .07em; color: var(--texto2);
+  text-transform: uppercase; margin: 0 0 2px; }}
+.trilha span + span::before {{ content: "›"; margin: 0 8px; }}
+.trilha span:last-child {{ color: var(--acento); }}
+.fichas {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+  margin: 4px 0 14px; }}
+.ficha {{ background: var(--cartao2); border: 1px solid var(--borda); border-radius: 10px;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }}
+.ficha .rotulo {{ font: 600 10.5px var(--mono); letter-spacing: .06em; color: var(--texto2);
+  text-transform: uppercase; }}
+.ficha .valor {{ font: 700 21px/1.2 var(--sans); color: var(--texto);
+  font-variant-numeric: tabular-nums; }}
+.ficha .valor small {{ font-size: 12px; font-weight: 500; color: var(--texto2); margin-left: 3px; }}
+.ficha .extra {{ font-size: 11.5px; color: var(--texto2); }}
+.ranking .item.atual {{ color: var(--acento); font-weight: 700; }}
+.sub-rot {{ font: 600 11px var(--mono); letter-spacing: .06em; color: var(--texto2);
+  text-transform: uppercase; margin: 0 0 8px; }}
 
 .checagens {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; }}
 .checagens div {{ font-size: 12.5px; color: var(--texto2); }}

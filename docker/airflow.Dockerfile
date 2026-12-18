@@ -6,5 +6,5 @@ COPY --chown=airflow:0 pyproject.toml README.md /opt/datalake/
 COPY --chown=airflow:0 src /opt/datalake/src
 RUN pip install --no-cache-dir "apache-airflow==${AIRFLOW_VERSION}" /opt/datalake
 
-# Extensão do DuckDB para S3 já na imagem: as tarefas não dependem de baixá-la.
-RUN python -c "import duckdb; duckdb.execute('INSTALL httpfs')"
+# Extensões do DuckDB (S3 e geográfica) já na imagem: as tarefas não dependem de baixá-las.
+RUN python -c "import duckdb; duckdb.execute('INSTALL httpfs'); duckdb.execute('INSTALL spatial')"

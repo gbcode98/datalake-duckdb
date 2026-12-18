@@ -26,7 +26,7 @@ def carimbo_ingestao() -> str:
     return datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
 
 
-def _sql_str(valor: str) -> str:
+def sql_str(valor: str) -> str:
     return "'" + str(valor).replace("'", "''") + "'"
 
 
@@ -110,8 +110,14 @@ class Lake:
             self.fs.create_dir(self._fs(prefixo), recursive=True)
 
     # ------------------------------------------------------------------ DuckDB
-    def conectar(self) -> duckdb.DuckDBPyConnection:
+    def conectar(self, espacial: bool = False) -> duckdb.DuckDBPyConnection:
+        """Conexão DuckDB com acesso ao lake. `espacial` carrega as funções ST_* (contornos)."""
         con = duckdb.connect()
+        if espacial:
+            con.execute("INSTALL spatial")
+            con.execute("LOAD spatial")
+            # Coordenadas sempre em (longitude, latitude), como no GeoJSON.
+            con.execute("SET geometry_always_xy = true")
         if self.bucket:
             con.execute("INSTALL httpfs")
             con.execute("LOAD httpfs")
@@ -119,13 +125,13 @@ class Lake:
                 f"""
                 CREATE OR REPLACE SECRET lake (
                     TYPE s3,
-                    KEY_ID {_sql_str(self.cfg.s3_access_key)},
-                    SECRET {_sql_str(self.cfg.s3_secret_key)},
-                    REGION {_sql_str(self.cfg.s3_region)},
-                    ENDPOINT {_sql_str(self.cfg.s3_endpoint or "s3.amazonaws.com")},
+                    KEY_ID {sql_str(self.cfg.s3_access_key)},
+                    SECRET {sql_str(self.cfg.s3_secret_key)},
+                    REGION {sql_str(self.cfg.s3_region)},
+                    ENDPOINT {sql_str(self.cfg.s3_endpoint or "s3.amazonaws.com")},
                     URL_STYLE 'path',
                     USE_SSL {str(self.cfg.s3_use_ssl).lower()},
-                    SCOPE {_sql_str(self.raiz)}
+                    SCOPE {sql_str(self.raiz)}
                 )
                 """
             )
@@ -134,7 +140,7 @@ class Lake:
     def ler_tabela(self, camada: str, tabela: str) -> str:
         """Expressão SQL que lê uma tabela parquet do lake."""
         glob = self.uri(camada, tabela, "**", "*.parquet")
-        return f"read_parquet({_sql_str(glob)}, hive_partitioning = true)"
+        return f"read_parquet({sql_str(glob)}, hive_partitioning = true)"
 
     def registrar_views(self, con: duckdb.DuckDBPyConnection, camada: str, tabelas: Iterable[str]):
         for tabela in tabelas:
@@ -156,13 +162,13 @@ class Lake:
         self.limpar(f"{camada}/{tabela}")
         self.garantir_dir(f"{camada}/{tabela}")
         if particoes:
-            destino = _sql_str(self.uri(camada, tabela))
+            destino = sql_str(self.uri(camada, tabela))
             opcoes = (
                 f"FORMAT parquet, COMPRESSION zstd, PARTITION_BY ({', '.join(particoes)}), "
                 "FILENAME_PATTERN 'parte_{i}', OVERWRITE_OR_IGNORE true"
             )
         else:
-            destino = _sql_str(self.uri(camada, tabela, "parte_0.parquet"))
+            destino = sql_str(self.uri(camada, tabela, "parte_0.parquet"))
             opcoes = "FORMAT parquet, COMPRESSION zstd"
         con.execute(f"COPY _saida TO {destino} ({opcoes})")
         con.execute("DROP TABLE _saida")

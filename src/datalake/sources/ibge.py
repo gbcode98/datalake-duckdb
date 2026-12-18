@@ -1,4 +1,4 @@
-"""IBGE: estados, capitais (nome e centroide) e população estimada por estado."""
+"""IBGE: estados, municípios, contornos (malhas) e população estimada."""
 
 from __future__ import annotations
 
@@ -29,3 +29,29 @@ def populacao_estados() -> list[dict]:
     A primeira linha da resposta é o cabeçalho; ela fica no bronze como veio.
     """
     return http.get_json(f"{SIDRA}/t/6579/n3/all/v/9324/p/all")
+
+
+def todos_municipios() -> list[dict]:
+    """Todos os municípios, com UF e região, num formato plano (uma chave por campo)."""
+    return http.get_json(f"{LOCALIDADES}/municipios", {"view": "nivelado"})
+
+
+def malha_brasil(divisao: str) -> list[dict]:
+    """Contornos do Brasil divididos por "UF" ou por "municipio", em GeoJSON.
+
+    A qualidade mínima basta para mapa de painel: o país inteiro por município
+    ocupa uns 3,6 MB. Devolve uma feição por item: código IBGE e geometria.
+    """
+    colecao = http.get_json(
+        f"{MALHAS}/paises/BR",
+        {"formato": "application/vnd.geo+json", "intrarregiao": divisao, "qualidade": "minima"},
+    )
+    return [
+        {"codarea": f["properties"]["codarea"], "geometry": f["geometry"]}
+        for f in colecao["features"]
+    ]
+
+
+def populacao_municipios() -> list[dict]:
+    """Tabela 6579 do SIDRA no nível de município (N6), só o ano mais recente."""
+    return http.get_json(f"{SIDRA}/t/6579/n6/all/v/9324/p/last")

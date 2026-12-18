@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import math
+import unicodedata
 from datetime import timedelta
+from functools import partial
 from html import escape
 
 import numpy as np
@@ -27,6 +31,28 @@ MESES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "
 TICKS_MES = pd.date_range("2000-01-01", periods=12, freq="MS")
 TEMAS = {"escuro": ":material/dark_mode: Escuro", "claro": ":material/light_mode: Claro"}
 SEM_BARRA = {"displayModeBar": False}
+METRICAS = {  # cor do mapa do território: coluna, unidade, casas decimais
+    "Por mil habitantes": ("gd_kw_por_mil_hab", "kW por mil hab.", 0),
+    "Potência total": ("gd_mw", "MW", 1),
+}
+FASES_USINA = {
+    "Em operação": ("operacao",),
+    "Previstas": ("construcao", "construcao_nao_iniciada"),
+    "Nenhuma": (),
+}
+NOMES_FASE = {
+    "operacao": "em operação",
+    "construcao": "em construção",
+    "construcao_nao_iniciada": "construção não iniciada",
+}
+USINA_MIN_BRASIL_MW = 100  # na visão do Brasil, só as grandes; num estado, todas a partir de 1 MW
+TABELAS_TERRITORIO = (
+    "geracao_uf",
+    "geracao_municipio",
+    "usinas_mapa",
+    "geracao_distribuida_anual",
+    "contornos_mapa",
+)
 
 st.set_page_config(
     page_title="Energia e clima no Brasil", page_icon=":material/bolt:", layout="wide"
@@ -62,7 +88,13 @@ def carregar() -> dict[str, pd.DataFrame] | None:
         return None
     con = lake.conectar()
     tabelas = {}
-    for nome in ("energia_diaria", "matriz_mensal", "sensibilidade_clima", "clima_capitais_mensal"):
+    for nome in (
+        "energia_diaria",
+        "matriz_mensal",
+        "sensibilidade_clima",
+        "clima_capitais_mensal",
+        *TABELAS_TERRITORIO,
+    ):
         if lake.tem_arquivos(f"gold/{nome}"):
             tabelas[nome] = con.sql(f"SELECT * FROM {lake.ler_tabela('gold', nome)}").df()
     if lake.tem_arquivos("qualidade"):
@@ -74,6 +106,80 @@ def carregar() -> dict[str, pd.DataFrame] | None:
     return tabelas
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def contornos(uf: str) -> dict:
+    """GeoJSON dos estados (uf="BR") ou dos municípios de um estado; o id é a sigla ou o código."""
+    tab = carregar()["contornos_mapa"]
+    if uf == "BR":
+        parte = tab[tab["nivel"] == "uf"]
+        ids = parte["uf"]
+    else:
+        parte = tab[(tab["nivel"] == "municipio") & (tab["uf"] == uf)]
+        ids = parte["codigo"].astype(str)
+    feicoes = [
+        {"type": "Feature", "id": i, "properties": {}, "geometry": json.loads(g)}
+        for i, g in zip(ids, parte["geojson"], strict=True)
+    ]
+    return {"type": "FeatureCollection", "features": feicoes}
+
+
+def enquadrar(
+    caixa: pd.DataFrame, largura: int = 820, altura: int = 620, folga: float = 0.3
+) -> tuple[dict, float]:
+    """Centro e zoom (Web Mercator, blocos de 512 px) para a caixa caber no mapa."""
+
+    def y(lat: float) -> float:
+        return math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+
+    lon0, lon1 = float(caixa["lon_min"].min()), float(caixa["lon_max"].max())
+    y0, y1 = y(float(caixa["lat_min"].min())), y(float(caixa["lat_max"].max()))
+    dx = max(lon1 - lon0, 0.01) / 360
+    dy = max(y1 - y0, 0.0002) / (2 * math.pi)
+    zoom = min(math.log2(largura / 512 / dx), math.log2(altura / 512 / dy)) - folga
+    lat = math.degrees(2 * math.atan(math.exp((y0 + y1) / 2)) - math.pi / 2)
+    return {"lat": lat, "lon": (lon0 + lon1) / 2}, min(zoom, 10.0)
+
+
+# ------------------------------------------------------- navegação do mapa
+def _navegar(uf: str | None = None, municipio: str = "") -> None:
+    """Troca o recorte do território ("" = estado inteiro). O contador renova a chave do
+    mapa, que volta sem seleção."""
+    if uf is not None:
+        st.session_state["terr_uf"] = uf
+    st.session_state["terr_mun"] = municipio
+    st.session_state["terr_nav"] += 1
+
+
+def _ao_clicar_no_mapa(chave: str, nivel: str) -> None:
+    """Clique numa área desce um nível; numa usina, vai para o estado ou o município dela."""
+    for ponto in st.session_state[chave]["selection"]["points"]:
+        alvo = ponto.get("location")
+        if alvo is None and ponto.get("customdata"):
+            alvo = ponto["customdata"][4 if nivel == "uf" else 5]
+        if alvo:
+            if nivel == "uf":
+                _navegar(uf=str(alvo))
+            else:
+                _navegar(municipio=str(alvo))
+            return
+
+
+def _ao_trocar_municipio() -> None:
+    st.session_state["terr_nav"] += 1
+
+
+def _voltar() -> None:
+    if st.session_state.get("terr_mun"):
+        _navegar()
+    else:
+        _navegar(uf="BR")
+
+
+if "terr_uf" not in st.session_state:
+    st.session_state["terr_uf"] = "BR"
+    st.session_state["terr_nav"] = 0
+
+
 # --------------------------------------------------------------- formatos
 def fmt(valor: float, casas: int = 0) -> str:
     texto = f"{valor:,.{casas}f}"
@@ -83,6 +189,26 @@ def fmt(valor: float, casas: int = 0) -> str:
 def sinal(valor: float, casas: int = 1) -> str:
     """Número com sinal no formato brasileiro: +3,5 / -0,2."""
     return ("+" if valor >= 0 else "−") + fmt(abs(valor), casas)
+
+
+def potencia(mw: float) -> str:
+    """MW abaixo de 1 GW, GW acima."""
+    if abs(mw) >= 1000:
+        return f"{fmt(mw / 1000, 1)}<small>GW</small>"
+    return f"{fmt(mw, 1)}<small>MW</small>"
+
+
+def percentual(fracao: float) -> str:
+    return "<1%" if 0 < fracao < 0.005 else f"{fmt(fracao * 100, 0)}%"
+
+
+def sem_acento(texto: str) -> str:
+    return unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode().lower()
+
+
+def translucido(cor: str, alfa: float) -> str:
+    r, g, b = (int(cor[i : i + 2], 16) for i in (1, 3, 5))
+    return f"rgba({r}, {g}, {b}, {alfa})"
 
 
 def mes_ano(data: pd.Timestamp) -> str:
@@ -118,6 +244,25 @@ def mostrar(fig: go.Figure) -> None:
 
 def cartao(chave: str):
     return st.container(border=True, key=f"cartao_{chave}")
+
+
+def ficha(rotulo: str, valor: str, extra: str = "") -> str:
+    extra = f'<div class="extra">{extra}</div>' if extra else ""
+    return (
+        f'<div class="ficha"><div class="rotulo">{rotulo}</div>'
+        f'<div class="valor">{valor}</div>{extra}</div>'
+    )
+
+
+def ranking(linhas: list[tuple[int, str, str, str, bool]]) -> str:
+    """Itens (posição, nome, sigla, valor, em destaque) no formato da lista de ranking."""
+    itens = "".join(
+        f'<div class="item{" atual" if atual else ""}"><span class="pos">{pos}</span>'
+        f'<span>{escape(nome)}<span class="uf">{sigla}</span></span><span class="v">{valor}</span>'
+        "</div>"
+        for pos, nome, sigla, valor, atual in linhas
+    )
+    return f'<div class="ranking">{itens}</div>'
 
 
 def variacao(valor: float, unidade: str, casas: int = 1, melhor_se_sobe: bool | None = None) -> str:
@@ -239,7 +384,7 @@ if dados is None:
 energia = dados["energia_diaria"]
 ultima = energia["data"].max()
 qualidade = dados.get("qualidade")
-selos = [f"Dados até {ultima:%d/%m/%Y}", "ONS · IBGE · Open-Meteo"]
+selos = [f"Dados até {ultima:%d/%m/%Y}", "ONS · ANEEL · IBGE · Open-Meteo"]
 if qualidade is not None and not qualidade.empty:
     ok, total = int(qualidade["ok"].sum()), len(qualidade)
     classe = "selo ok" if ok == total else "selo"
@@ -251,7 +396,8 @@ topo.html(
     '<div class="topo"><div class="kicker">Data lake · energia e clima</div>'
     '<div class="titulo">Energia e clima no Brasil</div>'
     '<p class="sub">Carga, geração e reservatórios do ONS cruzados com o clima das 27 capitais '
-    "(Open-Meteo), ponderado pela população dos estados (IBGE).</p>"
+    "(Open-Meteo), ponderado pela população dos estados (IBGE), e a geração da ANEEL "
+    "de cada município do país.</p>"
     f'<div class="selos">{selos_html}</div></div>'
 )
 
@@ -338,12 +484,13 @@ if temp:
     )
 html(f'<div class="kpis">{"".join(cartoes)}</div>')
 
-aba_carga, aba_geracao, aba_reserv, aba_mapa, aba_dados = st.tabs(
+aba_carga, aba_geracao, aba_reserv, aba_mapa, aba_territorio, aba_dados = st.tabs(
     [
         ":material/bolt: Carga e clima",
         ":material/solar_power: Geração",
         ":material/water_drop: Reservatórios",
         ":material/map: Mapa das capitais",
+        ":material/travel_explore: Geração no território",
         ":material/table_rows: Dados",
     ]
 )
@@ -778,6 +925,478 @@ with aba_mapa:
                 f"{fmt(menos[coluna], casas)}{unidade}."
             )
 
+# ------------------------------------------------------------- território
+with aba_territorio:
+    if not all(nome in dados for nome in TABELAS_TERRITORIO):
+        st.info(
+            "As tabelas de território ainda não existem. Rode `datalake ingerir territorio`, "
+            "`datalake ingerir aneel`, `datalake silver` e `datalake gold`."
+        )
+    else:
+        ger_uf = dados["geracao_uf"]
+        ger_mun = dados["geracao_municipio"].assign(codigo=lambda d: d["cod_municipio"].astype(str))
+        todas_usinas = dados["usinas_mapa"].assign(
+            codigo=lambda d: d["cod_municipio"].map(lambda c: "" if pd.isna(c) else str(int(c)))
+        )
+        usinas = todas_usinas.dropna(subset=["latitude", "longitude"])
+        caixas = dados["contornos_mapa"][
+            ["nivel", "codigo", "uf", "lon_min", "lon_max", "lat_min", "lat_max"]
+        ]
+        estados = dict(zip(ger_uf["uf"], ger_uf["estado"], strict=True))
+        if st.session_state["terr_uf"] not in ("BR", *estados):
+            st.session_state["terr_uf"] = "BR"
+
+        # ------------------------------------------------------- controles
+        c_uf, c_mun, c_cor, c_usinas = st.columns([1.3, 1.5, 1.9, 2.1], vertical_alignment="bottom")
+        c_uf.selectbox(
+            "Estado",
+            ["BR", *sorted(estados, key=lambda u: sem_acento(estados[u]))],
+            format_func=lambda u: "Brasil" if u == "BR" else estados[u],
+            key="terr_uf",
+            on_change=_navegar,
+        )
+        uf = st.session_state["terr_uf"]
+        mun_uf = ger_mun[ger_mun["uf"] == uf]
+        if uf == "BR":
+            c_mun.selectbox("Município", ["Escolha um estado"], disabled=True)
+            mun = None
+        else:
+            nomes = dict(zip(mun_uf["codigo"], mun_uf["municipio"], strict=True))
+            if st.session_state.get("terr_mun") not in nomes:
+                st.session_state["terr_mun"] = ""
+            c_mun.selectbox(
+                "Município",
+                ["", *sorted(nomes, key=lambda c: sem_acento(nomes[c]))],
+                format_func=lambda c: nomes[c] if c else "Todos os municípios",
+                key="terr_mun",
+                on_change=_ao_trocar_municipio,
+            )
+            mun = st.session_state["terr_mun"] or None
+        metrica = (
+            c_cor.segmented_control(
+                "Cor do mapa", list(METRICAS), default="Por mil habitantes", key="terr_metrica"
+            )
+            or "Por mil habitantes"
+        )
+        fase = (
+            c_usinas.segmented_control(
+                "Usinas de 1 MW ou mais", list(FASES_USINA), default="Em operação", key="terr_fase"
+            )
+            or "Em operação"
+        )
+
+        coluna, unidade, casas = METRICAS[metrica]
+        if uf == "BR":
+            nivel, areas = "uf", ger_uf.assign(id=ger_uf["uf"], nome=ger_uf["estado"])
+            caixa = caixas[caixas["nivel"] == "uf"]
+        else:
+            nivel, areas = "municipio", mun_uf.assign(id=mun_uf["codigo"], nome=mun_uf["municipio"])
+            caixa = caixas[(caixas["nivel"] == "municipio") & (caixas["uf"] == uf)]
+        linha_mun = mun_uf.set_index("codigo").loc[mun] if mun else None
+        nome_sel = (
+            f"{linha_mun['municipio']} ({uf})" if mun else ("Brasil" if uf == "BR" else estados[uf])
+        )
+        trilha = (
+            ["Brasil"]
+            + ([estados[uf]] if uf != "BR" else [])
+            + ([linha_mun["municipio"]] if mun else [])
+        )
+
+        esq, dir_ = st.columns([3, 1.25], gap="medium")
+        # ------------------------------------------------------------ mapa
+        with esq, cartao("territorio_mapa"):
+            titulo, voltar = st.columns([4, 1.25], vertical_alignment="center")
+            titulo.html(
+                '<div class="trilha">'
+                + "".join(f"<span>{escape(parte)}</span>" for parte in trilha)
+                + "</div>"
+            )
+            with titulo:
+                if uf == "BR":
+                    cabecalho(
+                        "Micro e minigeração distribuída por estado",
+                        f"Cor: {unidade} · clique num estado para ver os municípios",
+                    )
+                else:
+                    cabecalho(
+                        f"Micro e minigeração distribuída nos municípios de {estados[uf]}",
+                        f"Cor: {unidade} · clique num município para ver o detalhe",
+                    )
+            if uf != "BR":
+                voltar.button(
+                    f"Voltar para {uf}" if mun else "Voltar para o Brasil",
+                    icon=":material/arrow_back:",
+                    on_click=_voltar,
+                    width="stretch",
+                )
+            z = areas[coluna]
+            validos = z.dropna()
+            if validos.empty:
+                zmin, zmax = 0.0, 1.0
+            else:
+                zmin, zmax = (float(v) for v in np.percentile(validos, [5, 95]))
+            zmax = max(zmax, zmin + 1)
+            rampa = T.rampa_geracao
+            fig = go.Figure()
+            fig.add_trace(
+                go.Choroplethmap(
+                    geojson=contornos(uf),
+                    locations=areas["id"],
+                    z=z,
+                    zmin=zmin,
+                    zmax=zmax,
+                    colorscale=[[i / (len(rampa) - 1), cor] for i, cor in enumerate(rampa)],
+                    marker=dict(
+                        opacity=0.9, line=dict(color=T.fundo, width=0.9 if nivel == "uf" else 0.4)
+                    ),
+                    unselected=dict(marker=dict(opacity=0.9)),
+                    customdata=areas[
+                        ["nome", "gd_kw_por_mil_hab", "gd_mw", "gd_instalacoes", "populacao"]
+                    ].to_numpy(dtype=object),
+                    hovertemplate=(
+                        "<b>%{customdata[0]}</b><br>%{customdata[1]:,.0f} kW por mil hab.<br>"
+                        "%{customdata[2]:,.1f} MW em %{customdata[3]:,.0f} instalações<br>"
+                        "População: %{customdata[4]:,.0f}<extra></extra>"
+                    ),
+                    colorbar=dict(
+                        title=dict(text=unidade, side="top", font=dict(color=T.texto2, size=11)),
+                        tickfont=dict(color=T.texto2),
+                        orientation="h",
+                        nticks=6,
+                        thickness=9,
+                        len=0.36,
+                        x=1,
+                        xanchor="right",
+                        y=-0.015,
+                        yanchor="top",
+                        outlinewidth=0,
+                    ),
+                    showlegend=False,
+                )
+            )
+            if mun:
+                fig.add_trace(
+                    go.Choroplethmap(
+                        geojson=contornos(uf),
+                        locations=[mun],
+                        z=[1],
+                        colorscale=[[0, "rgba(0,0,0,0)"], [1, "rgba(0,0,0,0)"]],
+                        showscale=False,
+                        marker=dict(line=dict(color=T.texto, width=2.5)),
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                )
+            pontos = usinas[usinas["fase"].isin(FASES_USINA[fase])]
+            if uf == "BR":
+                pontos = pontos[pontos["potencia_mw"] >= USINA_MIN_BRASIL_MW]
+            else:
+                pontos = pontos[pontos["uf"] == uf]
+            maior = float(usinas["potencia_mw"].max() or 1.0)
+            pontos = pontos.sort_values("potencia_mw", ascending=False).assign(
+                tamanho=lambda d: 6 + 24 * np.sqrt(d["potencia_mw"] / maior),
+                descricao=lambda d: d["tipo"] + " · " + d["fase"].map(NOMES_FASE),
+                lugar=lambda d: (
+                    d["municipio"].fillna("município não identificado") + " (" + d["uf"] + ")"
+                ),
+            )
+            for fonte, nome in FONTES.items():
+                parte = pontos[pontos["fonte"] == fonte]
+                if parte.empty:
+                    continue
+                comum = dict(lat=parte["latitude"], lon=parte["longitude"], mode="markers")
+                fig.add_trace(  # anel em volta do ponto, que o Scattermap não desenha
+                    go.Scattermap(
+                        **comum,
+                        marker=dict(size=parte["tamanho"] + 3, color=T.cartao),
+                        legendgroup=fonte,
+                        showlegend=False,
+                        hoverinfo="skip",
+                    )
+                )
+                fig.add_trace(
+                    go.Scattermap(
+                        **comum,
+                        name=nome,
+                        legendgroup=fonte,
+                        marker=dict(size=parte["tamanho"], color=T.fontes[fonte]),
+                        unselected=dict(marker=dict(opacity=1)),
+                        customdata=parte[
+                            ["nome", "descricao", "potencia_mw", "lugar", "uf", "codigo"]
+                        ].to_numpy(dtype=object),
+                        hovertemplate=(
+                            "<b>%{customdata[0]}</b><br>%{customdata[1]}<br>"
+                            "%{customdata[2]:,.1f} MW · %{customdata[3]}<extra></extra>"
+                        ),
+                    )
+                )
+            if mun:  # o município com os vizinhos em volta
+                foco = caixa[caixa["codigo"].astype(str) == mun]
+                centro, zoom = enquadrar(foco, altura=530, folga=2.2)
+            else:
+                centro, zoom = enquadrar(caixa, altura=530)
+            fig.update_layout(
+                height=630,
+                margin=dict(l=0, r=0, t=34, b=66),
+                paper_bgcolor="rgba(0,0,0,0)",
+                map=dict(style=T.mapa, center=centro, zoom=zoom),
+                separators=",.",
+                hoverlabel=dict(bgcolor=T.cartao2, bordercolor=T.borda, font=dict(color=T.texto)),
+                legend=dict(
+                    title=dict(text="Usinas", font=dict(color=T.texto2, size=12)),
+                    orientation="h",
+                    x=0,
+                    y=1,
+                    xanchor="left",
+                    yanchor="bottom",
+                    bgcolor="rgba(0,0,0,0)",
+                    font=dict(color=T.texto2, size=12),
+                ),
+            )
+            chave_mapa = f"terr_mapa_{uf}_{st.session_state['terr_nav']}"
+            st.plotly_chart(
+                fig,
+                key=chave_mapa,
+                on_select=partial(_ao_clicar_no_mapa, chave_mapa, nivel),
+                selection_mode="points",
+                width="stretch",
+                theme=None,
+                config=SEM_BARRA,
+            )
+            if fase == "Nenhuma":
+                tamanho_nota = ""
+            elif uf == "BR":
+                tamanho_nota = (
+                    f"No Brasil, só as usinas de {USINA_MIN_BRASIL_MW} MW ou mais; "
+                    "escolha um estado para ver todas a partir de 1 MW. "
+                )
+            else:
+                tamanho_nota = "Área do círculo proporcional à potência da usina. "
+            nota(
+                f"{tamanho_nota}As cores vão do 5º ao 95º percentil, para um caso fora da curva "
+                "não apagar os demais. Contornos do IBGE, simplificados."
+            )
+
+        # --------------------------------------------------------- resumo
+        with dir_, cartao("territorio_resumo"):
+            if mun:
+                base = linha_mun
+                pop_texto = f"{fmt(base['populacao'], 0)} habitantes"
+            elif uf != "BR":
+                base = ger_uf.set_index("uf").loc[uf]
+                pop_texto = f"{fmt(base['populacao'] / 1e6, 1)} mi de habitantes"
+            else:
+                somas = ger_uf[
+                    [
+                        "gd_mw",
+                        "gd_instalacoes",
+                        "populacao",
+                        "usinas_operacao",
+                        "usinas_mw_operacao",
+                        "usinas_mw_previstas",
+                    ]
+                ].sum()
+                pesos = ger_uf["gd_mw"] / max(somas["gd_mw"], 1e-9)
+                base = pd.Series(
+                    {
+                        **somas,
+                        "gd_kw_por_mil_hab": 1e6 * somas["gd_mw"] / somas["populacao"],
+                        "gd_participacao_solar": (ger_uf["gd_participacao_solar"] * pesos).sum(),
+                        "gd_participacao_residencial": (
+                            ger_uf["gd_participacao_residencial"] * pesos
+                        ).sum(),
+                    }
+                )
+                pop_texto = f"{fmt(base['populacao'] / 1e6, 1)} mi de habitantes"
+
+            # posição na comparação com os vizinhos do mesmo nível
+            comparaveis, nome_col = (ger_uf, "estado") if uf == "BR" else (mun_uf, "municipio")
+            posicao = ""
+            if uf != "BR" and not mun:
+                acima = int((ger_uf["gd_kw_por_mil_hab"] > base["gd_kw_por_mil_hab"]).sum())
+                posicao = f"{acima + 1}º de {len(ger_uf)} estados"
+            elif mun and pd.notna(base["gd_kw_por_mil_hab"]):
+                acima = int((mun_uf["gd_kw_por_mil_hab"] > base["gd_kw_por_mil_hab"]).sum())
+                posicao = f"{acima + 1}º de {len(mun_uf)} em {uf}"
+            elif uf == "BR":
+                posicao = pop_texto
+
+            cabecalho(nome_sel, f"Dados da ANEEL de {ger_mun['referencia_aneel'].max():%d/%m/%Y}")
+            solar = base["gd_participacao_solar"]
+            residencial = base["gd_participacao_residencial"]
+            mistura = (
+                f"{fmt(solar * 100, 0)}% solar · {fmt(residencial * 100, 0)}% residencial"
+                if pd.notna(solar) and pd.notna(residencial)
+                else "nenhuma instalação"
+            )
+            por_mil = base["gd_kw_por_mil_hab"]
+            previstas = base["usinas_mw_previstas"]
+            html(
+                '<div class="fichas">'
+                + ficha("Geração distribuída", potencia(base["gd_mw"]), mistura)
+                + ficha(
+                    "Por mil habitantes",
+                    f"{fmt(por_mil, 0)}<small>kW</small>" if pd.notna(por_mil) else "–",
+                    posicao,
+                )
+                + ficha(
+                    "Instalações",
+                    fmt(base["gd_instalacoes"], 0),
+                    pop_texto if uf != "BR" else "micro e minigeração",
+                )
+                + ficha(
+                    "Usinas ≥ 1 MW",
+                    potencia(base["usinas_mw_operacao"]),
+                    f"{fmt(base['usinas_operacao'], 0)} em operação"
+                    + (f" · {fmt(previstas, 0)} MW previstos" if previstas else ""),
+                )
+                + "</div>"
+            )
+
+            ordenados = comparaveis.dropna(subset=[coluna]).sort_values(coluna, ascending=False)
+            ordenados = ordenados.reset_index(drop=True)
+            onde = "Estados" if uf == "BR" else f"Municípios de {uf}"
+            html(f'<div class="sub-rot">{onde} · {metrica.lower()}</div>')
+            simbolo = unidade.split()[0]  # "kW" ou "MW"
+            linhas = [
+                (
+                    i + 1,
+                    r[nome_col],
+                    r["uf"] if uf == "BR" else "",
+                    f"{fmt(r[coluna], casas)} {simbolo}",
+                    bool(mun) and r["codigo"] == mun,
+                )
+                for i, r in ordenados.head(10).iterrows()
+            ]
+            if mun and mun not in set(ordenados.head(10).get("codigo", [])):
+                achado = ordenados.index[ordenados["codigo"] == mun]
+                if len(achado):  # o município escolhido entra no fim, com a sua posição
+                    i = int(achado[0])
+                    r = ordenados.loc[i]
+                    linhas.append(
+                        (i + 1, r[nome_col], "", f"{fmt(r[coluna], casas)} {simbolo}", True)
+                    )
+            html(ranking(linhas))
+            if not ordenados.empty:
+                lider = ordenados.iloc[0]
+                if mun:
+                    texto = (
+                        f"<b>{escape(linha_mun['municipio'])}</b> tem "
+                        f"{fmt(por_mil, 0)} kW por mil habitantes; a média de {uf} é "
+                        f"{fmt(ger_uf.set_index('uf').loc[uf, 'gd_kw_por_mil_hab'], 0)}."
+                        if pd.notna(por_mil)
+                        else f"{escape(linha_mun['municipio'])} não tem população estimada."
+                    )
+                elif coluna == "gd_mw":
+                    texto = (
+                        f"<b>{escape(lider[nome_col])}</b> tem a maior potência: "
+                        f"{fmt(lider['gd_mw'], 1)} MW, "
+                        f"{fmt(lider['gd_mw'] / max(base['gd_mw'], 1e-9) * 100, 0)}% "
+                        f"do total de {'todo o Brasil' if uf == 'BR' else estados[uf]}."
+                    )
+                else:
+                    texto = (
+                        f"<b>{escape(lider[nome_col])}</b> lidera com "
+                        f"{fmt(lider['gd_kw_por_mil_hab'], 0)} kW por mil habitantes; "
+                        f"a média de {'todo o Brasil' if uf == 'BR' else estados[uf]} é "
+                        f"{fmt(base['gd_kw_por_mil_hab'], 0)}."
+                    )
+                destaque(texto)
+
+        # -------------------------------------------------- série e usinas
+        esq, dir_ = st.columns([3, 1.25], gap="medium")
+        with esq, cartao("territorio_anual"):
+            anual = dados["geracao_distribuida_anual"]
+            if mun:
+                anual = anual[anual["cod_municipio"].astype(str) == mun]
+            elif uf != "BR":
+                anual = anual[anual["uf"] == uf]
+            por_ano = anual.groupby("ano", as_index=False)[["mw", "instalacoes"]].sum()
+            por_ano = por_ano[por_ano["ano"] >= 2012]  # a micro e minigeração começa em 2012
+            cabecalho(
+                "Quanto entrou por ano", f"Micro e minigeração distribuída em {nome_sel} · MW"
+            )
+            if por_ano.empty:
+                st.info("Nenhuma instalação de micro ou minigeração registrada aqui.")
+            else:
+                ano_ref = int(ger_mun["referencia_aneel"].max().year)
+                fig = go.Figure(
+                    go.Bar(
+                        x=por_ano["ano"],
+                        y=por_ano["mw"],
+                        marker=dict(
+                            color=T.acento,
+                            opacity=[0.45 if a == ano_ref else 1 for a in por_ano["ano"]],
+                        ),
+                        customdata=por_ano["instalacoes"],
+                        hovertemplate=(
+                            "%{x}: %{y:,.1f} MW em %{customdata:,.0f} instalações<extra></extra>"
+                        ),
+                    )
+                )
+                estilo(fig, T, 300, legenda=False).update_layout(bargap=0.25, barcornerradius=4)
+                fig.update_xaxes(dtick=1, tickformat="d")
+                fig.update_yaxes(title_text="MW")
+                if ano_ref in set(por_ano["ano"]):
+                    fig.add_annotation(
+                        x=ano_ref,
+                        y=float(por_ano.loc[por_ano["ano"] == ano_ref, "mw"].iloc[0]),
+                        yanchor="bottom",
+                        showarrow=False,
+                        text="parcial",
+                        font=dict(color=T.texto2, size=11),
+                    )
+                mostrar(fig)
+                nota(
+                    "Ano da última atualização cadastral na ANEEL: a base não traz a data de "
+                    f"conexão, mas a curva acompanha a expansão da geração distribuída. {ano_ref} "
+                    "vai até a data da base."
+                )
+
+        with dir_, cartao("territorio_usinas"):
+            aqui = todas_usinas
+            if mun:
+                aqui = aqui[aqui["codigo"] == mun]
+            elif uf != "BR":
+                aqui = aqui[aqui["uf"] == uf]
+            operando = aqui[aqui["fase"] == "operacao"]
+            cabecalho("Usinas de 1 MW ou mais", f"Em operação em {nome_sel}, por fonte")
+            if operando.empty:
+                html('<p class="nota">Nenhuma usina de 1 MW ou mais em operação aqui.</p>')
+            else:
+                mw = operando.groupby("fonte")["potencia_mw"].sum()
+                total = float(mw.sum())
+                segmentos = "".join(
+                    f'<div style="flex:{mw[f] / total:.4f};background:{T.fontes[f]}" '
+                    f'title="{n} {mw[f] / total:.0%}"></div>'
+                    for f, n in FONTES.items()
+                    if mw.get(f, 0) > 0
+                )
+                legenda = "".join(
+                    f'<span style="--cor:{T.fontes[f]}">{n} '
+                    f"<b>{percentual(mw[f] / total)}</b></span>"
+                    for f, n in FONTES.items()
+                    if mw.get(f, 0) > 0
+                )
+                html(f'<div class="segbar">{segmentos}</div><div class="legenda">{legenda}</div>')
+                maiores = operando.nlargest(5, "potencia_mw")
+                html('<div class="sub-rot" style="margin-top:16px">Maiores</div>')
+                html(
+                    ranking(
+                        [
+                            (i, r.nome, r.tipo, f"{fmt(r.potencia_mw, 0)} MW", False)
+                            for i, r in enumerate(maiores.itertuples(), start=1)
+                        ]
+                    )
+                )
+            planejadas = aqui[aqui["fase"] != "operacao"]
+            if not planejadas.empty:
+                nota(
+                    f"Mais {fmt(len(planejadas), 0)} usinas previstas, com "
+                    f"{fmt(planejadas['potencia_mw'].sum(), 0)} MW, entre construção e "
+                    "construção não iniciada."
+                )
+
 # ------------------------------------------------------------------ dados
 with aba_dados:
     colunas = {
@@ -839,6 +1458,7 @@ with aba_dados:
 html(
     '<div class="rodape-fontes">Fontes: <a href="https://dados.ons.org.br">ONS, dados abertos</a> '
     '(CC-BY) · <a href="https://servicodados.ibge.gov.br/api/docs">IBGE</a> · '
-    '<a href="https://open-meteo.com">Open-Meteo</a> (CC-BY 4.0, reanálise ERA5). '
-    "Mapa: © OpenStreetMap, © CARTO.</div>"
+    '<a href="https://open-meteo.com">Open-Meteo</a> (CC-BY 4.0, reanálise ERA5) · '
+    '<a href="https://dadosabertos.aneel.gov.br">ANEEL</a> (ODbL). '
+    "Contornos: IBGE. Mapa: © OpenStreetMap, © CARTO.</div>"
 )

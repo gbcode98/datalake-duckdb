@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -12,9 +13,9 @@ from zoneinfo import ZoneInfo
 import duckdb
 
 from . import quality
-from .config import CAPITAIS, DATASETS_ONS, Config
-from .lake import Lake, carimbo_ingestao
-from .sources import ibge, ons, open_meteo
+from .config import CAPITAIS, DATASETS_ANEEL, DATASETS_ONS, USINA_POTENCIA_MINIMA_KW, Config
+from .lake import Lake, carimbo_ingestao, sql_str
+from .sources import aneel, ibge, ons, open_meteo
 
 log = logging.getLogger(__name__)
 
@@ -42,19 +43,32 @@ SILVER = {
         Tabela("geracao_horaria", "silver", particoes=("ano",)),
         Tabela("reservatorios_diario", "silver"),
         Tabela("clima_diario", "silver"),
+        Tabela("municipios", "silver"),
+        Tabela("contornos_uf", "silver"),
+        Tabela("populacao_municipios", "silver"),
+        Tabela("geracao_distribuida", "silver"),
+        Tabela("usinas", "silver"),
     )
 }
 GRUPOS_SILVER = {
     "ibge": ("estados", "populacao_estados"),
     "ons": tuple(DATASETS_ONS),
     "clima": ("clima_diario",),
+    "territorio": ("municipios", "contornos_uf", "populacao_municipios"),
+    "aneel": tuple(DATASETS_ANEEL),
 }
-# A ordem importa: sensibilidade_clima lê energia_diaria.
+# A ordem importa: sensibilidade_clima lê energia_diaria; geracao_municipio lê usinas_mapa;
+# geracao_uf lê geracao_municipio.
 GOLD = (
     Tabela("energia_diaria", "gold"),
     Tabela("matriz_mensal", "gold"),
     Tabela("sensibilidade_clima", "gold"),
     Tabela("clima_capitais_mensal", "gold"),
+    Tabela("usinas_mapa", "gold"),
+    Tabela("geracao_municipio", "gold"),
+    Tabela("geracao_uf", "gold"),
+    Tabela("geracao_distribuida_anual", "gold"),
+    Tabela("contornos_mapa", "gold"),
 )
 
 
@@ -86,6 +100,81 @@ def ingerir_ibge(cfg: Config | None = None) -> dict:
         lake.escrever_jsonl(f"bronze/ibge/{nome}/ingestao={ingestao}/dados.jsonl.gz", registros)
     resumo = {"ingestao": ingestao, **{nome: len(r) for nome, r in lotes.items()}}
     log.info("IBGE: %s", resumo)
+    return resumo
+
+
+def ingerir_territorio(cfg: Config | None = None) -> dict:
+    """Municípios, contornos (por UF e por município) e população municipal, do IBGE."""
+    _, lake = _contexto(cfg)
+    ingestao = carimbo_ingestao()
+    lotes = {
+        "municipios": ibge.todos_municipios(),
+        "malha_uf": ibge.malha_brasil("UF"),
+        "malha_municipios": ibge.malha_brasil("municipio"),
+        "populacao_municipios": ibge.populacao_municipios(),
+    }
+    for nome, registros in lotes.items():
+        lake.escrever_jsonl(f"bronze/ibge/{nome}/ingestao={ingestao}/dados.jsonl.gz", registros)
+    resumo = {"ingestao": ingestao, **{nome: len(r) for nome, r in lotes.items()}}
+    log.info("IBGE (território): %s", resumo)
+    return resumo
+
+
+def ingerir_aneel(conjunto: str, cfg: Config | None = None) -> dict:
+    """Baixa um conjunto da ANEEL para um diretório temporário e grava no bronze o necessário.
+
+    A geração distribuída entra agregada por município, sem CPF/CNPJ nem nome do titular;
+    as usinas, só a partir de 1 MW. O arquivo baixado é apagado no fim, e um arquivo
+    com a mesma versão (ETag) do último não é baixado de novo.
+    """
+    _, lake = _contexto(cfg)
+    pacote, arquivo = DATASETS_ANEEL[conjunto]
+    base = f"bronze/aneel/{conjunto}"
+    manifesto = lake.ler_json(f"{base}/_manifesto.json") or {}
+    url = aneel.url_do_arquivo(pacote, arquivo)
+    versao = aneel.versao(url)
+    if versao and manifesto.get("versao") == versao:
+        resumo = {"conjunto": conjunto, "baixado": False, "referencia": manifesto["referencia"]}
+        log.info("ANEEL: %s", resumo)
+        return resumo
+
+    consulta = (SQL / "bronze" / f"aneel_{conjunto}.sql").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="aneel_") as pasta:
+        local = Path(pasta) / arquivo
+        tamanho = aneel.baixar(url, local)
+        con = duckdb.connect()
+        con.execute(
+            "CREATE TEMP TABLE saida AS "
+            + consulta.replace("{arquivo}", sql_str(local.as_posix())).replace(
+                "{potencia_minima}", str(USINA_POTENCIA_MINIMA_KW)
+            )
+        )
+        linhas, referencia = con.execute(
+            "SELECT count(*), max(try_cast(DatGeracaoConjuntoDados AS DATE)) FROM saida"
+        ).fetchone()
+        if not linhas:
+            raise RuntimeError(f"Arquivo da ANEEL sem linhas aproveitáveis: {url}")
+        parquet = Path(pasta) / "saida.parquet"
+        destino = sql_str(parquet.as_posix())
+        con.execute(f"COPY saida TO {destino} (FORMAT parquet, COMPRESSION zstd)")
+        con.close()
+        lake.escrever_bytes(f"{base}/referencia={referencia}/dados.parquet", parquet.read_bytes())
+    manifesto = {
+        "url": url,
+        "versao": versao,
+        "referencia": str(referencia),
+        "bytes_baixados": tamanho,
+        "linhas_gravadas": linhas,
+        "ingerido_em": carimbo_ingestao(),
+    }
+    lake.escrever_json(f"{base}/_manifesto.json", manifesto)
+    resumo = {
+        "conjunto": conjunto,
+        "baixado": True,
+        "referencia": str(referencia),
+        "linhas": linhas,
+    }
+    log.info("ANEEL: %s", resumo)
     return resumo
 
 
@@ -189,7 +278,7 @@ def _referencias(con: duckdb.DuckDBPyConnection) -> None:
 
 def construir_silver(tabelas: list[str] | tuple[str, ...], cfg: Config | None = None) -> dict:
     _, lake = _contexto(cfg)
-    con = lake.conectar()
+    con = lake.conectar(espacial=True)
     _referencias(con)
     linhas = {}
     for nome in tabelas:
@@ -203,7 +292,7 @@ def construir_silver(tabelas: list[str] | tuple[str, ...], cfg: Config | None = 
 
 def construir_gold(cfg: Config | None = None) -> dict:
     _, lake = _contexto(cfg)
-    con = lake.conectar()
+    con = lake.conectar(espacial=True)
     lake.registrar_views(con, "silver", SILVER)
     linhas = {}
     for tabela in GOLD:
@@ -218,7 +307,7 @@ def construir_gold(cfg: Config | None = None) -> dict:
 def validar(camada: str, cfg: Config | None = None) -> list[dict]:
     """Roda as checagens da camada, grava o resultado no lake e falha se houver erro."""
     _, lake = _contexto(cfg)
-    con = lake.conectar()
+    con = lake.conectar(espacial=True)
     lake.registrar_views(con, "silver", SILVER)
     if camada == "gold":
         lake.registrar_views(con, "gold", [t.nome for t in GOLD])
@@ -246,6 +335,11 @@ def executar_tudo(cfg: Config | None = None) -> None:
     construir_silver(GRUPOS_SILVER["ons"], cfg)
     ingerir_clima(cfg)
     construir_silver(GRUPOS_SILVER["clima"], cfg)
+    ingerir_territorio(cfg)
+    construir_silver(GRUPOS_SILVER["territorio"], cfg)
+    for conjunto in DATASETS_ANEEL:
+        ingerir_aneel(conjunto, cfg)
+    construir_silver(GRUPOS_SILVER["aneel"], cfg)
     validar("silver", cfg)
     construir_gold(cfg)
     validar("gold", cfg)

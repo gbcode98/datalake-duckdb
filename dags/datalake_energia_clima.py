@@ -3,7 +3,8 @@
 
 Todo dia, depois que o ONS publica os dados do dia anterior:
 
-1. **bronze**: baixa as fontes como vieram (ONS, IBGE e Open-Meteo);
+1. **bronze**: baixa as fontes (ONS, IBGE, Open-Meteo e ANEEL). A geração distribuída
+   da ANEEL entra agregada por município, sem dados pessoais;
 2. **silver**: limpa, tipa e deduplica com DuckDB;
 3. **qualidade**: checagens em SQL; erro interrompe o pipeline;
 4. **gold**: tabelas prontas para análise, lidas pelo painel.
@@ -18,12 +19,12 @@ from datetime import timedelta
 import pendulum
 from airflow.sdk import dag, task
 
-from datalake.config import DATASETS_ONS
+from datalake.config import DATASETS_ANEEL, DATASETS_ONS
 
 
 @dag(
     dag_id="datalake_energia_clima",
-    description="ONS + IBGE + Open-Meteo -> bronze, silver e gold no S3, com DuckDB",
+    description="ONS + IBGE + Open-Meteo + ANEEL -> bronze, silver e gold no S3, com DuckDB",
     # O ONS atualiza os arquivos por volta do meio-dia (horário de Brasília).
     schedule="0 14 * * *",
     start_date=pendulum.datetime(2026, 1, 1, tz="America/Sao_Paulo"),
@@ -35,7 +36,7 @@ from datalake.config import DATASETS_ONS
         "retry_delay": timedelta(minutes=5),
         "execution_timeout": timedelta(minutes=30),
     },
-    tags=["datalake", "duckdb", "energia", "clima"],
+    tags=["datalake", "duckdb", "energia", "clima", "geo"],
     doc_md=__doc__,
 )
 def datalake_energia_clima():
@@ -59,6 +60,18 @@ def datalake_energia_clima():
         from datalake import pipeline
 
         return pipeline.ingerir_ons(dataset)
+
+    @task
+    def ingerir_territorio() -> dict:
+        from datalake import pipeline
+
+        return pipeline.ingerir_territorio()
+
+    @task
+    def ingerir_aneel(conjunto: str) -> dict:
+        from datalake import pipeline
+
+        return pipeline.ingerir_aneel(conjunto)
 
     @task
     def ingerir_clima() -> dict:
@@ -97,9 +110,17 @@ def datalake_energia_clima():
     silver_clima = silver.override(task_id="silver_clima")("clima")
     silver_ibge >> ingerir_clima() >> silver_clima
 
+    silver_territorio = silver.override(task_id="silver_territorio")("territorio")
+    lake >> ingerir_territorio() >> silver_territorio
+
+    aneel = ingerir_aneel.expand(conjunto=list(DATASETS_ANEEL))
+    silver_aneel = silver.override(task_id="silver_aneel")("aneel")
+    lake >> aneel >> silver_aneel
+
     validar_silver = validar.override(task_id="validar_silver")("silver")
     validar_gold = validar.override(task_id="validar_gold")("gold")
-    [silver_ibge, silver_ons, silver_clima] >> validar_silver >> construir_gold() >> validar_gold
+    silvers = [silver_ibge, silver_ons, silver_clima, silver_territorio, silver_aneel]
+    silvers >> validar_silver >> construir_gold() >> validar_gold
 
 
 datalake_energia_clima()
