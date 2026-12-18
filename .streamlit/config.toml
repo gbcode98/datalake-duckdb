@@ -1,9 +1,11 @@
+# Tema nativo escuro, na identidade do painel. O botão de tema do próprio painel
+# troca para o claro (CSS e gráficos), então o menu nativo fica escondido.
 [theme]
-base = "light"
-primaryColor = "#257de0"
-backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#f6f7f9"
-textColor = "#191919"
+base = "dark"
+primaryColor = "#a78bfa"
+backgroundColor = "#0a0b10"
+secondaryBackgroundColor = "#11131b"
+textColor = "#e6e7ee"
 
 [server]
 headless = true
@@ -12,4 +14,4 @@ headless = true
 gatherUsageStats = false
 
 [client]
-toolbarMode = "viewer"
+toolbarMode = "minimal"
