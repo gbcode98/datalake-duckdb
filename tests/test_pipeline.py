@@ -5,7 +5,7 @@ import pytest
 from conftest import ANO, CARGA_BASE, DIAS, SUBSISTEMAS, populacao, temperatura
 
 from datalake import pipeline, quality
-from datalake.config import CAPITAIS, DATASETS_ONS
+from datalake.config import CAPITAIS, DATASETS_ANEEL, DATASETS_ONS
 from datalake.lake import Lake
 
 HOJE = date(ANO, 1, DIAS + 1)
@@ -20,6 +20,11 @@ def rodar(cfg):
     pipeline.construir_silver(pipeline.GRUPOS_SILVER["ons"], cfg)
     pipeline.ingerir_clima(cfg, hoje=HOJE)
     pipeline.construir_silver(pipeline.GRUPOS_SILVER["clima"], cfg)
+    pipeline.ingerir_territorio(cfg)
+    pipeline.construir_silver(pipeline.GRUPOS_SILVER["territorio"], cfg)
+    for conjunto in DATASETS_ANEEL:
+        pipeline.ingerir_aneel(conjunto, cfg)
+    pipeline.construir_silver(pipeline.GRUPOS_SILVER["aneel"], cfg)
     pipeline.validar("silver", cfg)
     pipeline.construir_gold(cfg)
     pipeline.validar("gold", cfg)

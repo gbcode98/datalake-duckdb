@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -53,3 +54,17 @@ def head(url: str) -> dict[str, str]:
     resposta = _sessao().head(url, timeout=TIMEOUT, allow_redirects=True)
     resposta.raise_for_status()
     return {k.lower(): v for k, v in resposta.headers.items()}
+
+
+def baixar_arquivo(url: str, destino: Path) -> int:
+    """Baixa um arquivo grande em blocos direto para o disco. Retorna o tamanho em bytes."""
+    with _sessao().get(url, timeout=TIMEOUT, stream=True) as resposta:
+        resposta.raise_for_status()
+        esperado = int(resposta.headers.get("content-length") or 0)
+        with open(destino, "wb") as saida:
+            for bloco in resposta.iter_content(chunk_size=1 << 20):
+                saida.write(bloco)
+    tamanho = destino.stat().st_size
+    if esperado and tamanho != esperado:
+        raise OSError(f"Download incompleto de {url}: {tamanho} de {esperado} bytes")
+    return tamanho

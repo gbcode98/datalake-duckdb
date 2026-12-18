@@ -52,6 +52,11 @@ jobs:
             "SELECT subsistema, count(*) AS dias, min(data) AS primeiro, max(data) AS ultimo,
                     round(avg(temp_max_c), 1) AS temp_max_media FROM energia_diaria GROUP BY 1 ORDER BY 1"
           docker compose exec -T dashboard datalake consultar "SELECT * FROM sensibilidade_clima"
+          docker compose exec -T dashboard datalake consultar \
+            "SELECT uf, municipios, gd_mw, gd_kw_por_mil_hab, usinas_operacao, usinas_mw_operacao
+             FROM geracao_uf ORDER BY gd_kw_por_mil_hab DESC LIMIT 10"
+          docker compose exec -T dashboard datalake consultar \
+            "SELECT localizacao, count(*) AS usinas FROM usinas_mapa GROUP BY 1 ORDER BY 2 DESC"
       - name: Painel respondendo
         run: curl -fsS http://localhost:8501/_stcore/health
       - name: Logs em caso de falha

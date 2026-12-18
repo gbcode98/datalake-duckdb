@@ -24,6 +24,23 @@ DATASETS_ONS = {
     "reservatorios_diario": "ear-diario-por-subsistema",
 }
 
+# Conjuntos de dados da ANEEL (dadosabertos.aneel.gov.br): nome no lake -> (pacote, arquivo).
+DATASETS_ANEEL = {
+    # Micro e minigeração distribuída (painéis em telhados, etc.): uma linha por instalação.
+    "geracao_distribuida": (
+        "relacao-de-empreendimentos-de-geracao-distribuida",
+        "empreendimento-geracao-distribuida.parquet",
+    ),
+    # SIGA: usinas outorgadas, com coordenadas, potência e fase.
+    "usinas": (
+        "siga-sistema-de-informacoes-de-geracao-da-aneel",
+        "siga-empreendimentos-geracao.csv",
+    ),
+}
+# O SIGA também lista microusinas de pessoas físicas pelo nome do titular. Só usinas
+# a partir desta potência entram no lake.
+USINA_POTENCIA_MINIMA_KW = 1000
+
 # UF -> (código IBGE da capital, subsistema do ONS que atende a UF).
 # O clima de cada capital representa o estado, e a média do subsistema é
 # ponderada pela população dos estados. Roraima não entra na média: o estado

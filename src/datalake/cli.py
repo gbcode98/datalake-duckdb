@@ -2,6 +2,7 @@
 
 datalake executar                  # pipeline completo
 datalake ingerir ons --dataset carga_diaria
+datalake ingerir aneel --dataset usinas
 datalake silver carga_diaria geracao_horaria
 datalake gold
 datalake validar silver
@@ -15,7 +16,7 @@ import logging
 import sys
 
 from . import pipeline
-from .config import DATASETS_ONS, Config
+from .config import DATASETS_ANEEL, DATASETS_ONS, Config
 from .lake import Lake
 
 
@@ -36,12 +37,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="comando", required=True)
     sub.add_parser("executar", help="roda o pipeline inteiro")
     ingerir = sub.add_parser("ingerir", help="baixa uma fonte para o bronze")
-    ingerir.add_argument("fonte", choices=["ibge", "ons", "clima"])
+    ingerir.add_argument("fonte", choices=["ibge", "ons", "clima", "territorio", "aneel"])
     ingerir.add_argument(
         "--dataset",
-        choices=list(DATASETS_ONS),
+        choices=[*DATASETS_ONS, *DATASETS_ANEEL],
         action="append",
-        help="conjunto do ONS (padrão: todos)",
+        help="conjunto do ONS ou da ANEEL (padrão: todos os da fonte)",
     )
     silver = sub.add_parser("silver", help="reconstrói tabelas da camada silver")
     silver.add_argument("tabelas", nargs="*", help=f"padrão: todas ({', '.join(pipeline.SILVER)})")
@@ -63,9 +64,18 @@ def main(argv: list[str] | None = None) -> int:
             pipeline.ingerir_ibge()
         elif args.fonte == "clima":
             pipeline.ingerir_clima()
+        elif args.fonte == "territorio":
+            pipeline.ingerir_territorio()
         else:
-            for dataset in args.dataset or DATASETS_ONS:
-                pipeline.ingerir_ons(dataset)
+            conjuntos = DATASETS_ONS if args.fonte == "ons" else DATASETS_ANEEL
+            escolhidos = args.dataset or list(conjuntos)
+            if desconhecidos := set(escolhidos) - set(conjuntos):
+                parser.error(f"--dataset inválido para {args.fonte}: {', '.join(desconhecidos)}")
+            for dataset in escolhidos:
+                if args.fonte == "ons":
+                    pipeline.ingerir_ons(dataset)
+                else:
+                    pipeline.ingerir_aneel(dataset)
     elif args.comando == "silver":
         pipeline.construir_silver(args.tabelas or list(pipeline.SILVER))
     elif args.comando == "gold":

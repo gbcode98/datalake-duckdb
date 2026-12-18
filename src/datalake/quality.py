@@ -129,6 +129,89 @@ CHECAGENS = [
                 WHERE NOT EXISTS (SELECT 1 FROM clima_diario AS c
                                   WHERE c.cod_ibge = e.cod_ibge_capital)""",
     ),
+    # ------------------------------------------------------------ território
+    Checagem(
+        "municipios: chave única (município)",
+        "silver",
+        _duplicadas("municipios", "cod_municipio"),
+    ),
+    Checagem(
+        # Cadastro e população vêm de APIs diferentes: um download cortado aparece aqui.
+        "municipios: cadastro e população do IBGE têm os mesmos municípios",
+        "silver",
+        """SELECT count(*) FROM municipios AS m
+           FULL JOIN (SELECT DISTINCT cod_municipio FROM populacao_municipios) AS p
+             USING (cod_municipio)
+           WHERE m.municipio IS NULL OR p.cod_municipio IS NULL""",
+    ),
+    Checagem(
+        # A malha do IBGE é atualizada depois da criação de municípios novos.
+        "municipios: no máximo 5 sem contorno",
+        "silver",
+        "SELECT greatest(0, count(*) FILTER (WHERE geometria IS NULL) - 5) FROM municipios",
+    ),
+    Checagem(
+        # O mapa do painel só desenha polígonos.
+        "municipios e contornos_uf: contornos são polígonos válidos",
+        "silver",
+        """SELECT count(*) FROM (
+               SELECT geometria FROM municipios WHERE geometria IS NOT NULL
+               UNION ALL SELECT geometria FROM contornos_uf
+           ) WHERE ST_GeometryType(geometria) NOT IN ('POLYGON', 'MULTIPOLYGON')
+                OR NOT ST_IsValid(geometria)""",
+    ),
+    Checagem(
+        "municipios: soma das áreas confere com a dos estados (1%)",
+        "silver",
+        """SELECT CASE WHEN abs(m.area - u.area) <= 0.01 * u.area THEN 0 ELSE 1 END
+           FROM (SELECT sum(area_km2) AS area FROM municipios) AS m,
+                (SELECT sum(area_km2) AS area FROM contornos_uf) AS u""",
+    ),
+    Checagem(
+        "contornos_uf: 27 unidades da federação",
+        "silver",
+        "SELECT abs(count(DISTINCT cod_uf) - 27) FROM contornos_uf",
+    ),
+    Checagem(
+        "populacao_municipios: chave única (município, ano)",
+        "silver",
+        _duplicadas("populacao_municipios", "cod_municipio, ano"),
+    ),
+    Checagem(
+        "populacao_municipios: valores positivos",
+        "silver",
+        "SELECT count(*) FROM populacao_municipios WHERE populacao <= 0",
+    ),
+    # ----------------------------------------------------------------- ANEEL
+    Checagem(
+        "geracao_distribuida: todo município existe no IBGE",
+        "silver",
+        """SELECT count(DISTINCT cod_municipio) FROM geracao_distribuida
+           WHERE cod_municipio NOT IN (SELECT cod_municipio FROM municipios)""",
+    ),
+    Checagem(
+        "geracao_distribuida: potência e instalações positivas",
+        "silver",
+        "SELECT count(*) FROM geracao_distribuida WHERE potencia_kw <= 0 OR instalacoes <= 0",
+    ),
+    Checagem(
+        "usinas: chave única (CEG)",
+        "silver",
+        _duplicadas("usinas", "ceg"),
+    ),
+    Checagem(
+        # Garante que nenhuma microusina cadastrada no nome de pessoa física entrou.
+        "usinas: só a partir de 1 MW outorgado",
+        "silver",
+        "SELECT count(*) FROM usinas WHERE outorgada_kw IS NULL OR outorgada_kw < 1000",
+    ),
+    Checagem(
+        "usinas: coordenadas dentro do Brasil",
+        "silver",
+        """SELECT count(*) FROM usinas
+           WHERE latitude NOT BETWEEN -34 AND 6 OR longitude NOT BETWEEN -74.5 AND -28""",
+        severidade="aviso",
+    ),
     # ------------------------------------------------------------------ gold
     Checagem(
         "energia_diaria: nenhum dia faltando",
@@ -161,6 +244,35 @@ CHECAGENS = [
         """SELECT count(*) FROM (
                     SELECT sum(participacao) AS total FROM matriz_mensal GROUP BY subsistema, mes)
                 WHERE abs(total - 1) > 0.001""",
+    ),
+    Checagem(
+        "usinas_mapa: ao menos 99% das usinas com município",
+        "gold",
+        """SELECT greatest(0, count(*) FILTER (WHERE cod_municipio IS NULL) - count(*) // 100)
+           FROM usinas_mapa""",
+        severidade="aviso",
+    ),
+    Checagem(
+        "geracao_municipio: chave única (município)",
+        "gold",
+        _duplicadas("geracao_municipio", "cod_municipio"),
+    ),
+    Checagem(
+        "geracao_municipio: geração distribuída confere com a silver",
+        "gold",
+        """SELECT CASE WHEN abs(g.kw - s.kw) <= 0.0001 * s.kw + 1 THEN 0 ELSE 1 END
+           FROM (SELECT sum(gd_mw) * 1000 AS kw FROM geracao_municipio) AS g,
+                (SELECT sum(potencia_kw) AS kw FROM geracao_distribuida) AS s""",
+    ),
+    Checagem(
+        "geracao_uf: 27 unidades da federação",
+        "gold",
+        "SELECT abs(count(*) - 27) FROM geracao_uf",
+    ),
+    Checagem(
+        "contornos_mapa: toda UF tem contorno",
+        "gold",
+        "SELECT abs(count(*) FILTER (WHERE nivel = 'uf') - 27) FROM contornos_mapa",
     ),
 ]
 

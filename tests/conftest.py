@@ -10,7 +10,7 @@ import duckdb
 import pytest
 
 from datalake import http
-from datalake.config import CAPITAIS, DATASETS_ONS, VARIAVEIS_CLIMA, Config
+from datalake.config import CAPITAIS, DATASETS_ANEEL, DATASETS_ONS, VARIAVEIS_CLIMA, Config
 
 ANO = 2026
 DIAS = 10
@@ -25,6 +25,169 @@ def populacao(uf_indice: int) -> int:
 
 def temperatura(uf_indice: int) -> float:
     return 15.0 + uf_indice / 2
+
+
+# ------------------------------------------------------------------ território
+# Cada UF é um quadrado de 1,5° numa faixa de latitude; a metade oeste é a capital e a
+# leste, um município do interior (na primeira UF, um MultiPolygon com uma fresta).
+LAT_SUL, LAT_NORTE = -20.0, -18.5
+# Geração distribuída de cada capital e de cada município do interior (kW).
+GD_KW_CAPITAL = 10 * 5.0 + 2 * 50.0
+GD_KW_INTERIOR = 3 * 10.0 + 100.0
+
+
+def oeste(i: int) -> float:
+    return -73.0 + 1.6 * i
+
+
+def cod_interior(uf: str) -> int:
+    return CAPITAIS[uf][0] // 100000 * 100000 + 99999
+
+
+def populacao_municipio(i: int, capital: bool) -> int:
+    return 200_000 * (i + 1) if capital else 50_000
+
+
+def _retangulo(lon0: float, lon1: float, lat0: float, lat1: float) -> list:
+    return [[[lon0, lat0], [lon1, lat0], [lon1, lat1], [lon0, lat1], [lon0, lat0]]]
+
+
+def _malha(divisao: str) -> dict:
+    feicoes = []
+    for i, (uf, (cod, _)) in enumerate(CAPITAIS.items()):
+        x0, meio, x1 = oeste(i), oeste(i) + 0.75, oeste(i) + 1.5
+        if divisao == "UF":
+            geo = {"type": "Polygon", "coordinates": _retangulo(x0, x1, LAT_SUL, LAT_NORTE)}
+            feicoes.append({"properties": {"codarea": str(cod // 100000)}, "geometry": geo})
+            continue
+        capital = {"type": "Polygon", "coordinates": _retangulo(x0, meio, LAT_SUL, LAT_NORTE)}
+        if i == 0:
+            interior = {
+                "type": "MultiPolygon",
+                "coordinates": [  # duas partes separadas, como um município com ilha
+                    _retangulo(meio, x1, LAT_SUL, -19.26),
+                    _retangulo(meio, x1, -19.24, LAT_NORTE),
+                ],
+            }
+        else:
+            interior = {"type": "Polygon", "coordinates": _retangulo(meio, x1, LAT_SUL, LAT_NORTE)}
+        feicoes.append({"properties": {"codarea": str(cod)}, "geometry": capital})
+        feicoes.append({"properties": {"codarea": str(cod_interior(uf))}, "geometry": interior})
+    return {"type": "FeatureCollection", "features": feicoes}
+
+
+def _municipios() -> list[dict]:
+    linhas = []
+    for uf, (cod, _) in CAPITAIS.items():
+        for codigo, nome in ((cod, f"Cidade {uf}"), (cod_interior(uf), f"Interior {uf}")):
+            linhas.append(
+                {
+                    "municipio-id": codigo,
+                    "municipio-nome": nome,
+                    "UF-id": cod // 100000,
+                    "UF-sigla": uf,
+                    "regiao-nome": "Região",
+                }
+            )
+    return linhas
+
+
+def _geracao_distribuida(tmp: Path) -> Path:
+    """Uma linha por instalação, com CPF e nome do titular, como no arquivo da ANEEL."""
+    linhas = []
+    for uf, (cod, _) in CAPITAIS.items():
+        instalacoes = (
+            [(cod, "UFV", "Radiação solar", "Microgeracao", "Residencial", 5.0, "2024-03-01")] * 10
+            + [(cod, "UFV", "Radiação solar", "Microgeracao", "Comercial", 50.0, "2025-06-01")] * 2
+            + [
+                (
+                    cod_interior(uf),
+                    "UFV",
+                    "Radiação solar",
+                    "Microgeracao",
+                    "Rural",
+                    10.0,
+                    "2023-01-10",
+                )
+            ]
+            * 3
+            # 1900 é o "sem data" do cadastro da ANEEL.
+            + [
+                (
+                    cod_interior(uf),
+                    "UTE",
+                    "Biogás - RA",
+                    "Minigeracao",
+                    "Rural",
+                    100.0,
+                    "1900-01-01",
+                )
+            ]
+        )
+        linhas += [(uf, *linha) for linha in instalacoes]
+    destino = tmp / "geracao_distribuida.parquet"
+    con = duckdb.connect()
+    con.execute(
+        """CREATE TABLE gd (SigUF VARCHAR, CodMunicipioIbge BIGINT, SigTipoGeracao VARCHAR,
+           DscFonteGeracao VARCHAR, DscPorte VARCHAR, DscClasseConsumo VARCHAR,
+           MdaPotenciaInstaladaKW DOUBLE, DthAtualizaCadastralEmpreend DATE)"""
+    )
+    con.executemany("INSERT INTO gd VALUES (?, ?, ?, ?, ?, ?, ?, ?)", linhas)
+    con.execute(
+        f"""COPY (
+            SELECT DATE '{ANO}-01-11' AS DatGeracaoConjuntoDados, *, 1 AS QtdUCRecebeCredito,
+                   '123.456.789-00' AS NumCPFCNPJ, 'Fulano de Tal' AS NomTitularEmpreendimento,
+                   '88000-000' AS CodCEP
+            FROM gd
+        ) TO '{destino.as_posix()}' (FORMAT parquet)"""
+    )
+    return destino
+
+
+SIGA_COLUNAS = (
+    "DatGeracaoConjuntoDados;NomEmpreendimento;CodCEG;SigUFPrincipal;SigTipoGeracao;"
+    "DscFaseUsina;DscOrigemCombustivel;DscFonteCombustivel;DatEntradaOperacao;"
+    "MdaPotenciaOutorgadaKw;MdaPotenciaFiscalizadaKw;NumCoordNEmpreendimento;"
+    "NumCoordEEmpreendimento;DatInicioVigencia;DscMuninicpios"
+)
+
+
+def _usinas(tmp: Path) -> Path:
+    """CSV do SIGA com as manias reais: vírgula decimal, coordenada 0 e CEG repetido."""
+
+    def coord(valor: float) -> str:
+        return f"{valor:.8f}".replace(".", ",")
+
+    ufs = list(CAPITAIS)
+    linhas = [
+        # Hidrelétrica na capital da 1ª UF, em operação (duas vigências: fica a mais nova).
+        f"{ANO}-01-01;Usina Rio Azul;UHE.PH.{ufs[0]}.000001-0.1;{ufs[0]};UHE;Operação;Hídrica;"
+        f"Potencial hidráulico;2015-05-01;100000,00;98000;{coord(-19.2)};{coord(oeste(0) + 0.3)};"
+        f"2020-01-01;Cidade {ufs[0]} - {ufs[0]}",
+        f"{ANO}-01-01;Usina Rio Azul;UHE.PH.{ufs[0]}.000001-0.1;{ufs[0]};UHE;Operação;Hídrica;"
+        f"Potencial hidráulico;2015-05-01;90000,00;90000;{coord(-19.2)};{coord(oeste(0) + 0.3)};"
+        f"2010-01-01;Cidade {ufs[0]} - {ufs[0]}",
+        # Eólica em construção no interior da 2ª UF: vale a potência outorgada.
+        f"{ANO}-01-01;Parque Vento Forte;EOL.CV.{ufs[1]}.000002-0.1;{ufs[1]};EOL;Construção;"
+        f"Eólica;Cinética do vento;;50000,00;0;{coord(-19.0)};{coord(oeste(1) + 1.1)};"
+        f"2024-01-01;Interior {ufs[1]} - {ufs[1]}",
+        # Microusina de pessoa física: não pode entrar no lake.
+        f"{ANO}-01-01;Maria da Silva;UFV.RS.{ufs[2]}.000003-0.1;{ufs[2]};UFV;Operação;Solar;"
+        f"Radiação solar;2021-02-23;1,00;1;{coord(-19.5)};{coord(oeste(2) + 0.2)};2021-01-01;"
+        f"Cidade {ufs[2]} - {ufs[2]}",
+        # Térmica sem coordenada: fica no primeiro município citado.
+        f"{ANO}-01-01;Termo Sem Coordenada;UTE.FL.{ufs[3]}.000004-0.1;{ufs[3]};UTE;Operação;"
+        f"Fóssil;Petróleo;2004-07-08;20000,00;20000;0,00000000;0,00000000;2004-01-01;"
+        f"Interior {ufs[3]} - {ufs[3]}, Cidade {ufs[3]} - {ufs[3]}",
+        # Térmica no mar, fora dos contornos: o cadastro diz o município.
+        f"{ANO}-01-01;Termo do Porto;UTE.FL.{ufs[4]}.000005-0.1;{ufs[4]};UTE;Operação;Fóssil;"
+        f"Gás natural;2010-01-01;30000,00;30000;{coord(-21.5)};{coord(oeste(4) + 0.5)};"
+        f"2010-01-01;Cidade {ufs[4]} - {ufs[4]}",
+    ]
+    destino = tmp / "siga.csv"
+    texto = "\r\n".join([SIGA_COLUNAS, *linhas]) + "\r\n"
+    destino.write_text(texto, encoding="utf-8", newline="")  # CRLF como no arquivo real
+    return destino
 
 
 def _parquet(tmp: Path, nome: str, sql: str) -> bytes:
@@ -84,6 +247,10 @@ class APIFalsa:
 
     def __init__(self, tmp: Path):
         self.parquets = _arquivos_ons(tmp)
+        self.aneel = {
+            DATASETS_ANEEL["geracao_distribuida"][1]: _geracao_distribuida(tmp),
+            DATASETS_ANEEL["usinas"][1]: _usinas(tmp),
+        }
         self.chamadas: list[str] = []
         self.etag = "v1"
         self.ufs = list(CAPITAIS)
@@ -102,6 +269,29 @@ class APIFalsa:
                 }
                 for uf, (cod, _) in CAPITAIS.items()
             ]
+        if url.endswith("/localidades/municipios"):
+            return _municipios()
+        if "/malhas/paises/BR" in url:
+            return _malha(params["intrarregiao"])
+        if "apisidra" in url and "/n6/" in url:
+            cabecalho = {"NC": "Nível", "D1C": "Município", "D3N": "Ano", "V": "Valor"}
+            linhas = [cabecalho]
+            for i, (uf, (cod, _)) in enumerate(CAPITAIS.items()):
+                for codigo, capital in ((cod, True), (cod_interior(uf), False)):
+                    valor = str(populacao_municipio(i, capital))
+                    linhas.append({"NC": "6", "D1C": str(codigo), "D3N": str(ANO), "V": valor})
+            return linhas
+        if "dadosabertos.aneel.gov.br" in url:
+            pacote = params["id"]
+            arquivo = next(a for p, a in DATASETS_ANEEL.values() if p == pacote)
+            return {
+                "result": {
+                    "resources": [
+                        {"url": f"https://aneel.teste/{pacote}/dicionario.pdf"},
+                        {"url": f"https://aneel.teste/{pacote}/{arquivo}"},
+                    ]
+                }
+            }
         if "/localidades/municipios/" in url:
             codigos = url.rsplit("/", 1)[1].split("|")
             return [{"id": int(c), "nome": f"Capital {c}"} for c in codigos]
@@ -150,6 +340,12 @@ class APIFalsa:
         self.chamadas.append(f"HEAD {url}")
         return {"etag": f'"{self.etag}"'}
 
+    def baixar_arquivo(self, url: str, destino: Path) -> int:
+        self.chamadas.append(f"GET {url}")
+        conteudo = self.aneel[url.rsplit("/", 1)[1]].read_bytes()
+        destino.write_bytes(conteudo)
+        return len(conteudo)
+
     def get_bytes(self, url: str) -> bytes:
         self.chamadas.append(f"GET {url}")
         nome = re.search(r"ons\.teste/(\w+?)_\d{4}\.parquet", url).group(1)
@@ -162,6 +358,7 @@ def api(tmp_path, monkeypatch) -> APIFalsa:
     monkeypatch.setattr(http, "get_json", falsa.get_json)
     monkeypatch.setattr(http, "get_bytes", falsa.get_bytes)
     monkeypatch.setattr(http, "head", falsa.head)
+    monkeypatch.setattr(http, "baixar_arquivo", falsa.baixar_arquivo)
     return falsa
 
 
