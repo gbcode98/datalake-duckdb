@@ -1,6 +1,0 @@
-minio
-pandas
-pyarrow
-streamlit
-plotly
-duckdb
